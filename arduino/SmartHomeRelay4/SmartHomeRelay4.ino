@@ -9,7 +9,11 @@
 #include <esp_wifi.h>
 #include <esp_https_server.h>
 #include <freertos/semphr.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/x509_crt.h>
+#include <mutex>
 #include "LocalTlsIdentity.h"
+#include "RelayMqtt.h"
 
 #if !CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1
 #error "Select an Arduino ESP32 3.x core with provisioning Security 1 enabled."
@@ -54,9 +58,15 @@ bool relayResetInProgress = false;
 bool bleFinished = false;
 char accessCode[33];
 httpd_handle_t localServer = nullptr;
+std::mutex enrollmentLock;
+String incomingHubProfile;
+String pendingHubProfile;
+bool hubUploadOpen = false;
+bool hubProfileReady = false;
+char deviceFingerprint[65];
 
-// The Arduino Wi-Fi callback runs on a separate task. Only loop() writes
-// settings or changes relay outputs after setup().
+// The Arduino Wi-Fi callback runs on a separate task. Settings are written
+// from setup() and loop(). Relay access from network tasks uses relayLock.
 std::atomic<bool> provisioningSucceeded{false};
 std::atomic<bool> provisioningFailed{false};
 std::atomic<bool> provisioningEnded{false};
@@ -65,6 +75,12 @@ std::atomic<bool> ipAcquired{false};
 void setRelay(size_t i, bool on) {
   gpio_set_level(channels[i].relayPin, on != channels[i].activeLow);
   state[i].relayOn = on;
+}
+
+void setRelayFromMqtt(size_t channel, bool on) {
+  xSemaphoreTake(relayLock, portMAX_DELAY);
+  if (!relayResetInProgress) setRelay(channel, on);
+  xSemaphoreGive(relayLock);
 }
 
 void initChannels() {
@@ -113,6 +129,74 @@ bool loadDeviceSecret(const char *key, char (&secret)[33]) {
   }
   secret[sizeof(secret) - 1] = '\0';
   return settings.putString(key, secret) == sizeof(secret) - 1;
+}
+
+bool loadDeviceFingerprint() {
+  mbedtls_x509_crt certificate;
+  mbedtls_x509_crt_init(&certificate);
+  uint8_t hash[32];
+  const bool success =
+      mbedtls_x509_crt_parse(&certificate,
+          reinterpret_cast<const uint8_t *>(deviceCertificate), sizeof(deviceCertificate)) == 0 &&
+      mbedtls_sha256(certificate.raw.p, certificate.raw.len, hash, 0) == 0;
+  mbedtls_x509_crt_free(&certificate);
+  if (!success) return false;
+  for (size_t i = 0; i < sizeof(hash); ++i) {
+    snprintf(deviceFingerprint + i * 2, 3, "%02x", static_cast<unsigned>(hash[i]));
+  }
+  return true;
+}
+
+esp_err_t enrollmentRequest(uint32_t, const uint8_t *input, ssize_t length,
+                            uint8_t **output, ssize_t *outputLength, void *) {
+  std::lock_guard<std::mutex> guard(enrollmentLock);
+  const char *reply = "invalid";
+  char identity[97];
+  if (length == 1 && input[0] == 'I' && deviceFingerprint[0] && accessCode[0]) {
+    snprintf(identity, sizeof(identity), "%s%s", accessCode, deviceFingerprint);
+    reply = identity;
+  } else if (length == 1 && input[0] == 'B') {
+    incomingHubProfile = "";
+    pendingHubProfile = "";
+    hubProfileReady = false;
+    hubUploadOpen = true;
+    reply = "ok";
+  } else if (length > 1 && length <= 121 && input[0] == 'D' && hubUploadOpen &&
+             incomingHubProfile.length() + length - 1 <= 3000 &&
+             memchr(input + 1, 0, length - 1) == nullptr &&
+             incomingHubProfile.concat(reinterpret_cast<const char *>(input + 1), length - 1)) {
+    reply = "ok";
+  } else if (length == 1 && input[0] == 'C' && hubUploadOpen) {
+    hubUploadOpen = false;
+    if (validRelayMqttProfile(incomingHubProfile.c_str())) {
+      pendingHubProfile = std::move(incomingHubProfile);
+      hubProfileReady = true;
+      reply = "ok";
+    }
+    incomingHubProfile = "";
+  } else if (length == 1 && input[0] == 'S') {
+    hubUploadOpen = false;
+    incomingHubProfile = "";
+    pendingHubProfile = "";
+    hubProfileReady = false;
+    reply = "ok";
+  }
+  *output = reinterpret_cast<uint8_t *>(strdup(reply));
+  if (!*output) return ESP_ERR_NO_MEM;
+  *outputLength = strlen(reply);
+  return ESP_OK;
+}
+
+bool saveEnrollment() {
+  std::lock_guard<std::mutex> guard(enrollmentLock);
+  const char *saved = hubProfileReady ? pendingHubProfile.c_str() : "standalone";
+  if (settings.putString("hub_profile", saved) != strlen(saved)) return false;
+  const bool success = configureRelayMqtt(hubProfileReady ? saved : "");
+  pendingHubProfile = "";
+  incomingHubProfile = "";
+  hubUploadOpen = false;
+  hubProfileReady = false;
+  return success;
 }
 
 bool authenticated(httpd_req_t *request) {
@@ -233,6 +317,11 @@ void startNetwork() {
 
   configured = settings.getBool("configured", false);
   if (configured) {
+    const String saved = settings.getString("hub_profile", "");
+    if (saved.length() && !configureRelayMqtt(saved == "standalone" ? "" : saved.c_str())) {
+      configureRelayMqtt("");
+      Serial.println("Stored MQTT enrollment is invalid.");
+    }
     bleFinished = true;
     WiFi.setAutoReconnect(true);
     WiFi.begin();
@@ -249,23 +338,45 @@ void startNetwork() {
     Serial.println("Could not prepare device identity for pairing.");
     return;
   }
+  if (!loadDeviceSecret("lan_code", accessCode) || !loadDeviceFingerprint()) {
+    Serial.println("Could not prepare local HTTPS credentials for app setup.");
+    return;
+  }
   snprintf(pairingName, sizeof(pairingName), "PROV_R4_%02X%02X%02X",
            static_cast<unsigned>(mac[3]), static_cast<unsigned>(mac[4]),
            static_cast<unsigned>(mac[5]));
 
   // Start a clean provisioning session, including after an interrupted setup.
 #if __has_include(<network_provisioning/manager.h>)
+  WiFiProv.initProvision(NETWORK_PROV_SCHEME_BLE, NETWORK_PROV_SCHEME_HANDLER_FREE_BTDM, true);
+  if (network_prov_mgr_endpoint_create("smarthome") != ESP_OK) {
+    Serial.println("Could not create the BLE enrollment endpoint.");
+    return;
+  }
   WiFiProv.beginProvision(NETWORK_PROV_SCHEME_BLE,
                           NETWORK_PROV_SCHEME_HANDLER_FREE_BTDM,
                           NETWORK_PROV_SECURITY_1, pairingCode, pairingName,
                           nullptr, nullptr, true);
+  if (network_prov_mgr_endpoint_register("smarthome", enrollmentRequest, nullptr) != ESP_OK) {
+    Serial.println("Could not register the BLE enrollment endpoint.");
+  }
 #else
+  WiFiProv.initProvision(WIFI_PROV_SCHEME_BLE, WIFI_PROV_SCHEME_HANDLER_FREE_BTDM, true);
+  if (wifi_prov_mgr_endpoint_create("smarthome") != ESP_OK) {
+    Serial.println("Could not create the BLE enrollment endpoint.");
+    return;
+  }
   WiFiProv.beginProvision(WIFI_PROV_SCHEME_BLE,
                           WIFI_PROV_SCHEME_HANDLER_FREE_BTDM,
                           WIFI_PROV_SECURITY_1, pairingCode, pairingName,
                           nullptr, nullptr, true);
+  if (wifi_prov_mgr_endpoint_register("smarthome", enrollmentRequest, nullptr) != ESP_OK) {
+    Serial.println("Could not register the BLE enrollment endpoint.");
+  }
 #endif
   Serial.printf("BLE device: %s\nBench setup code: %s\n", pairingName, pairingCode);
+  Serial.printf("Setup QR payload: {\"ver\":\"v1\",\"name\":\"%s\",\"pop\":\"%s\","
+                "\"transport\":\"ble\"}\n", pairingName, pairingCode);
 }
 
 void resetWiFiAndRestart() {
@@ -282,6 +393,9 @@ void resetWiFiAndRestart() {
     relayResetInProgress = false;
     xSemaphoreGive(relayLock);
     return;
+  }
+  if (settings.isKey("hub_profile") && !settings.remove("hub_profile")) {
+    Serial.println("Could not erase the stored hub profile.");
   }
   if (esp_wifi_restore() != ESP_OK) {
     Serial.println("Wi-Fi storage will be cleared again at provisioning startup.");
@@ -338,7 +452,11 @@ void setup() {
 
 void loop() {
   if (provisioningSucceeded.exchange(false)) {
-    configured = settings.putBool("configured", true) != 0;
+    configured = saveEnrollment() && settings.putBool("configured", true) != 0;
+    if (!configured) {
+      Serial.println("Could not save app setup. Returning to BLE pairing.");
+      resetWiFiAndRestart();
+    }
     WiFi.setAutoReconnect(true);
     Serial.println(configured ? "Wi-Fi setup saved." : "Could not save setup status.");
   }
@@ -358,5 +476,13 @@ void loop() {
     startLocalControl();
   }
   pollSwitches();
+  if (configured && bleFinished && WiFi.status() == WL_CONNECTED) {
+    startRelayMqtt(channelCount, setRelayFromMqtt);
+    bool snapshot[channelCount];
+    xSemaphoreTake(relayLock, portMAX_DELAY);
+    for (size_t i = 0; i < channelCount; ++i) snapshot[i] = state[i].relayOn;
+    xSemaphoreGive(relayLock);
+    syncRelayMqtt(snapshot);
+  }
   delay(5);
 }

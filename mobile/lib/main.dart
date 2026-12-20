@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'add_device.dart';
 
 void main() => runApp(const MaterialApp(
       debugShowCheckedModeBanner: false,
@@ -88,8 +89,27 @@ class _RelayScreenState extends State<RelayScreen> {
       setState(() => _error = 'Enter the device IP, SHA-256 fingerprint, and local control code.');
       return;
     }
+    _openConnection(address.address, code, fingerprint);
+  }
+
+  Future<void> _addDevice() async {
+    final result = await Navigator.of(context).push<Enrollment>(
+      MaterialPageRoute(builder: (_) => const AddDevice()),
+    );
+    if (!mounted || result == null) return;
+    _address.text = result.address;
+    _fingerprint.text = result.fingerprint;
+    _openConnection(result.address, result.code, result.fingerprint);
+    if (result.hub) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Wi-Fi connected. Check the MQTT devices in Home Assistant.'),
+      ));
+    }
+  }
+
+  void _openConnection(String address, String code, String fingerprint) {
     _disconnect();
-    _device = RelayConnection(address.address, code, fingerprint);
+    _device = RelayConnection(address, code, fingerprint);
     _code.clear();
     unawaited(_refresh());
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -143,6 +163,7 @@ class _RelayScreenState extends State<RelayScreen> {
         padding: const EdgeInsets.all(20),
         children: [
           if (_device == null) ...[
+            FilledButton(onPressed: _addDevice, child: const Text('Add device')),
             TextField(
               controller: _address,
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
