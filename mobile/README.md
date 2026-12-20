@@ -25,6 +25,10 @@ from physical switches appear in the app. Connection details stay in memory.
    [Home Assistant guide](../arduino/SmartHomeRelay4/README.md). For the existing
    trusted-LAN port 1883 bench setup, add `--bench-plaintext` to the hub command.
    The encrypted option uses port 8883, the CA certificate, and a LAN time server.
+
+   The setup-code prompt hides input, including pasted text. On macOS you
+   can also copy the whole **Setup QR payload:** line from Serial Monitor and
+   run `pbpaste | python3 tools/setup_qr.py relay setup-cards/relay.png --from-serial`.
 3. In SmartHome, choose **Add device**, scan the relay card, and enter the
    2.4 GHz Wi-Fi details. To add the relay to Home Assistant, also scan the
    hub card and tap **Connect relay and home hub**. To use direct control

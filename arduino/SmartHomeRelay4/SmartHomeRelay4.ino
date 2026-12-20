@@ -51,6 +51,8 @@ bool settingsReady = false;
 bool configured = false;
 char pairingName[20];
 char pairingCode[33];
+char factoryDeviceId[13];
+bool factoryLabelReady = false;
 uint8_t resetFlips = 0;
 uint32_t firstFlipAt = 0;
 SemaphoreHandle_t relayLock;
@@ -345,6 +347,10 @@ void startNetwork() {
   snprintf(pairingName, sizeof(pairingName), "PROV_R4_%02X%02X%02X",
            static_cast<unsigned>(mac[3]), static_cast<unsigned>(mac[4]),
            static_cast<unsigned>(mac[5]));
+  snprintf(factoryDeviceId, sizeof(factoryDeviceId), "%02X%02X%02X%02X%02X%02X",
+           static_cast<unsigned>(mac[0]), static_cast<unsigned>(mac[1]),
+           static_cast<unsigned>(mac[2]), static_cast<unsigned>(mac[3]),
+           static_cast<unsigned>(mac[4]), static_cast<unsigned>(mac[5]));
 
   // Start a clean provisioning session, including after an interrupted setup.
 #if __has_include(<network_provisioning/manager.h>)
@@ -359,6 +365,7 @@ void startNetwork() {
                           nullptr, nullptr, true);
   if (network_prov_mgr_endpoint_register("smarthome", enrollmentRequest, nullptr) != ESP_OK) {
     Serial.println("Could not register the BLE enrollment endpoint.");
+    return;
   }
 #else
   WiFiProv.initProvision(WIFI_PROV_SCHEME_BLE, WIFI_PROV_SCHEME_HANDLER_FREE_BTDM, true);
@@ -372,11 +379,41 @@ void startNetwork() {
                           nullptr, nullptr, true);
   if (wifi_prov_mgr_endpoint_register("smarthome", enrollmentRequest, nullptr) != ESP_OK) {
     Serial.println("Could not register the BLE enrollment endpoint.");
+    return;
   }
 #endif
   Serial.printf("BLE device: %s\nBench setup code: %s\n", pairingName, pairingCode);
   Serial.printf("Setup QR payload: {\"ver\":\"v1\",\"name\":\"%s\",\"pop\":\"%s\","
                 "\"transport\":\"ble\"}\n", pairingName, pairingCode);
+  factoryLabelReady = true;
+}
+
+void pollFactorySerial() {
+  static char command[32];
+  static size_t length = 0;
+  static bool overflow = false;
+  for (size_t count = 0; count < sizeof(command) && Serial.available(); ++count) {
+    const int byte = Serial.read();
+    if (byte == '\r') continue;
+    if (byte == '\n') {
+      command[length] = '\0';
+      if (!overflow && strcmp(command, "FACTORY_LABEL_V1") == 0) {
+        if (factoryLabelReady && !configured) {
+          Serial.printf("Factory label payload: {\"device_id\":\"%s\",\"ver\":\"v1\","
+                        "\"name\":\"%s\",\"pop\":\"%s\",\"transport\":\"ble\"}\n",
+                        factoryDeviceId, pairingName, pairingCode);
+        } else {
+          Serial.println("Factory label unavailable");
+        }
+      }
+      length = 0;
+      overflow = false;
+    } else if (length < sizeof(command) - 1) {
+      command[length++] = static_cast<char>(byte);
+    } else {
+      overflow = true;
+    }
+  }
 }
 
 void resetWiFiAndRestart() {
@@ -484,5 +521,6 @@ void loop() {
     xSemaphoreGive(relayLock);
     syncRelayMqtt(snapshot);
   }
+  pollFactorySerial();
   delay(5);
 }
